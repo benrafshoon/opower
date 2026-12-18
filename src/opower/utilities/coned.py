@@ -1,6 +1,9 @@
 """Consolidated Edison (ConEd)."""
 
+import base64
+import hashlib
 import logging
+import secrets
 from asyncio import sleep
 from time import time
 from typing import Any, ClassVar
@@ -22,6 +25,10 @@ DT_COOKIE = "DT"
 LOGIN_DATA_CE_DEVICE_ID = "ce_device_id"
 LOGIN_DATA_DT = "dt"
 LOGIN_DATA_DT_DOMAIN = "dt_domain"
+MOBILE_OKTA_ISSUER = "https://coned.okta.com/oauth2/ausdskivshraS13d60x7"
+MOBILE_CLIENT_ID = "0oazm427hyZfXIPB20x7"
+MOBILE_REDIRECT_URI = "myaccount://conedison/callback"
+MOBILE_SCOPE = "offline_access dcx.read_profile_accounts"
 
 
 def _copy_device_cookie(jar: aiohttp.CookieJar, target_jar: AbstractCookieJar, base_url: URL) -> None:
@@ -161,6 +168,11 @@ class _ConEdTOTP(TOTP):
 class ConEd(UtilityBase):
     """Consolidated Edison (ConEd)."""
 
+    def __init__(self) -> None:
+        """Initialize."""
+        super().__init__()
+        self._refresh_token: str | None = None
+
     @staticmethod
     def name() -> str:
         """Distinct recognizable name of the utility."""
@@ -189,10 +201,117 @@ class ConEd(UtilityBase):
         """Return the website base URL. Overridable so tests can point at a local server."""
         return "https://www." + self.hostname()
 
+    def _mobile_oauth_config(self) -> tuple[str, str, str] | None:
+        """Return (issuer, client_id, redirect_uri) for mobile PKCE, or None to use web flow."""
+        if self.hostname() != "coned.com":
+            return None
+        return (MOBILE_OKTA_ISSUER, MOBILE_CLIENT_ID, MOBILE_REDIRECT_URI)
+
     @staticmethod
     def supports_realtime_usage() -> bool:
         """Check if Utility supports realtime usage reads."""
         return True
+
+    async def _async_refresh_mobile_token(
+        self,
+        session: aiohttp.ClientSession,
+        issuer: str,
+        client_id: str,
+        refresh_token: str,
+    ) -> str | None:
+        """Exchange a mobile PKCE refresh_token for a new access_token, or None if expired."""
+        connector = session.connector
+        async with (
+            aiohttp.ClientSession(
+                connector=connector,
+                connector_owner=connector is None,
+                cookie_jar=aiohttp.DummyCookieJar(),
+                headers={"User-Agent": USER_AGENT, "Accept": "application/json"},
+                trust_env=session.trust_env,
+                timeout=session.timeout,
+            ) as token_session,
+            token_session.post(
+                f"{issuer}/v1/token",
+                data={
+                    "grant_type": "refresh_token",
+                    "client_id": client_id,
+                    "refresh_token": refresh_token,
+                },
+            ) as resp,
+        ):
+            if resp.status in (400, 401):
+                _LOGGER.debug("ConEd mobile refresh_token rejected with HTTP %s; falling back to full login", resp.status)
+                self._refresh_token = None
+                return None
+            if resp.status != 200:
+                raise CannotConnect(f"ConEd mobile token refresh failed with HTTP {resp.status}")
+            token_data: Any = await resp.json()
+        access_token = token_data.get("access_token") if isinstance(token_data, dict) else None
+        if not isinstance(access_token, str) or not access_token:
+            raise CannotConnect("ConEd mobile token refresh did not return an access token")
+        new_refresh = token_data.get("refresh_token")
+        if isinstance(new_refresh, str) and new_refresh:
+            self._refresh_token = new_refresh
+        return access_token
+
+    async def _async_exchange_mobile_pkce(
+        self,
+        session: aiohttp.ClientSession,
+        issuer: str,
+        client_id: str,
+        redirect_uri: str,
+    ) -> str:
+        """Run ConEd's Okta PKCE authorize + token exchange using the active Okta session."""
+        code_verifier = secrets.token_urlsafe(32)
+        code_challenge = (
+            base64.urlsafe_b64encode(hashlib.sha256(code_verifier.encode("ascii")).digest()).decode("ascii").rstrip("=")
+        )
+        state = secrets.token_urlsafe(16)
+        nonce = secrets.token_urlsafe(16)
+
+        async with session.get(
+            f"{issuer}/v1/authorize",
+            params={
+                "client_id": client_id,
+                "redirect_uri": redirect_uri,
+                "response_type": "code",
+                "scope": MOBILE_SCOPE,
+                "state": state,
+                "nonce": nonce,
+                "code_challenge": code_challenge,
+                "code_challenge_method": "S256",
+            },
+            allow_redirects=False,
+        ) as resp:
+            location = resp.headers.get("Location", "")
+            if resp.status not in (301, 302, 303, 307, 308) or not location.startswith(redirect_uri):
+                raise CannotConnect(f"ConEd mobile OAuth authorize failed (HTTP {resp.status})")
+
+        query = URL(location).query
+        code = query.get("code")
+        if not code or query.get("state") != state:
+            raise CannotConnect("ConEd mobile OAuth authorize did not return a valid authorization code")
+
+        async with session.post(
+            f"{issuer}/v1/token",
+            data={
+                "grant_type": "authorization_code",
+                "client_id": client_id,
+                "redirect_uri": redirect_uri,
+                "code": code,
+                "code_verifier": code_verifier,
+            },
+            headers={"Accept": "application/json"},
+            raise_for_status=True,
+        ) as resp:
+            token_data: Any = await resp.json()
+
+        access_token = token_data.get("access_token") if isinstance(token_data, dict) else None
+        if not isinstance(access_token, str) or not access_token:
+            raise CannotConnect("ConEd mobile OAuth token exchange did not return an access token")
+        refresh_token = token_data.get("refresh_token")
+        self._refresh_token = refresh_token if isinstance(refresh_token, str) and refresh_token else None
+        return access_token
 
     async def async_login(
         self,
@@ -210,6 +329,12 @@ class ConEd(UtilityBase):
         device cookie (which lets a remembered device skip 2FA) is carried
         between the caller's session and the private one.
         """
+        if self._refresh_token and (mobile_config := self._mobile_oauth_config()):
+            issuer, client_id, _redirect_uri = mobile_config
+            refreshed = await self._async_refresh_mobile_token(session, issuer, client_id, self._refresh_token)
+            if refreshed is not None:
+                return refreshed
+
         base = self.base_url()
         base_url = URL(base)
         jar = aiohttp.CookieJar(quote_cookie=False)
@@ -344,6 +469,10 @@ class ConEd(UtilityBase):
         # Okta authorize -> coned.com/?code=... (the site exchanges the code server-side).
         async with session.get(redirectUrl, allow_redirects=True, raise_for_status=True):
             pass
+
+        if mobile_config := self._mobile_oauth_config():
+            issuer, client_id, redirect_uri = mobile_config
+            return await self._async_exchange_mobile_pkce(session, issuer, client_id, redirect_uri)
 
         # The Opower token is only minted after a second Okta round that the
         # energy-use page starts (state=opower|...); visiting it performs that round.

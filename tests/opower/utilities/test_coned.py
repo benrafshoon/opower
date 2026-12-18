@@ -1,6 +1,8 @@
 """Tests for Consolidated Edison (ConEd)."""
 
 import asyncio
+import base64
+import hashlib
 import socket
 import unittest
 from typing import Any
@@ -14,7 +16,14 @@ from yarl import URL
 
 from opower.exceptions import CannotConnect, InvalidAuth, MfaChallenge
 from opower.utilities import coned
-from opower.utilities.coned import ConEd, ConEdMfaHandler, _ConEdTOTP
+from opower.utilities.coned import (
+    MOBILE_CLIENT_ID,
+    MOBILE_OKTA_ISSUER,
+    MOBILE_REDIRECT_URI,
+    ConEd,
+    ConEdMfaHandler,
+    _ConEdTOTP,
+)
 from opower.utilities.oru import Oru
 
 LOGIN_API = "/sitecore/api/ssc/ConEdWeb-Foundation-Login-Areas-LoginAPI/User/0"
@@ -64,6 +73,13 @@ class _FakeConEd:
         self.dt_value = dt_value
         self.remember_device = remember_device
         self.trusted_devices: set[str] = set()
+        self.mobile_access_tokens: list[Any] = ["mobile-access-1", "mobile-access-2"]
+        self.mobile_refresh_token: str | None = "mobile-refresh-1"  # noqa: S105
+        self.mobile_refresh_status: int = 200
+        self.mobile_authorize_status: int = 302
+        self.mobile_bad_state: bool = False
+        self.pkce_challenges: dict[str, str] = {}
+        self.token_request_cookies: list[str | None] = []
         self.token = token
         self.login_ok = login_ok
         self.requests: list[str] = []
@@ -80,6 +96,8 @@ class _FakeConEd:
         r.add_post(LOGIN_API + "/Login", self.login)
         r.add_post(LOGIN_API + "/VerifyFactor", self.verify)
         r.add_get("/oauth2/authorize", self.authorize)
+        r.add_get("/oauth2/v1/authorize", self.mobile_authorize)
+        r.add_post("/oauth2/v1/token", self.mobile_token)
         r.add_get("/", self.home)
         r.add_get(ENERGY_USE, self.energy_use)
         r.add_get(TOKEN_API, self.get_token)
@@ -196,8 +214,53 @@ class _FakeConEd:
             return web.json_response(None)
         return web.json_response(self.token)
 
+    async def mobile_authorize(self, request: web.Request) -> web.Response:
+        self.requests.append("mobile_authorize")
+        if self.mobile_authorize_status != 302:
+            return web.Response(status=self.mobile_authorize_status)
+        if request.query.get("code_challenge_method") != "S256":
+            return web.Response(status=400, text="missing S256")
+        code = f"authcode-{len(self.pkce_challenges) + 1}"
+        self.pkce_challenges[code] = request.query["code_challenge"]
+        state = "wrong-state" if self.mobile_bad_state else request.query["state"]
+        redirect_uri = request.query["redirect_uri"]
+        return web.Response(status=302, headers={"Location": f"{redirect_uri}?code={code}&state={state}"})
 
-def _local_coned(base: str, totp_secret: str | None = TOTP_SECRET, cls: type[ConEd] = ConEd) -> ConEd:
+    async def mobile_token(self, request: web.Request) -> web.Response:
+        data = await request.post()
+        grant_type = str(data.get("grant_type", ""))
+        self.requests.append(f"mobile_token:{grant_type}")
+        self.token_request_cookies.append(request.headers.get("Cookie"))
+        if grant_type == "authorization_code":
+            code = str(data.get("code", ""))
+            verifier = str(data.get("code_verifier", ""))
+            expected = base64.urlsafe_b64encode(hashlib.sha256(verifier.encode("ascii")).digest()).decode("ascii").rstrip("=")
+            if self.pkce_challenges.get(code) != expected:
+                return web.json_response({"error": "invalid_grant"}, status=400)
+            access_token = self.mobile_access_tokens.pop(0) if self.mobile_access_tokens else None
+            payload: dict[str, Any] = {"access_token": access_token, "expires_in": 1800}
+            if self.mobile_refresh_token is not None:
+                payload["refresh_token"] = self.mobile_refresh_token
+            return web.json_response(payload)
+        if grant_type == "refresh_token":
+            if self.mobile_refresh_status != 200:
+                return web.json_response({"error": "invalid_grant"}, status=self.mobile_refresh_status)
+            if data.get("refresh_token") != self.mobile_refresh_token:
+                return web.json_response({"error": "invalid_grant"}, status=400)
+            access_token = self.mobile_access_tokens.pop(0) if self.mobile_access_tokens else None
+            return web.json_response(
+                {"access_token": access_token, "refresh_token": self.mobile_refresh_token, "expires_in": 1800}
+            )
+        return web.Response(status=400)
+
+
+def _local_coned(
+    base: str,
+    totp_secret: str | None = TOTP_SECRET,
+    cls: type[ConEd] = ConEd,
+    *,
+    mobile_issuer: str | None = None,
+) -> ConEd:
     """Return a ConEd instance pointed at the local fake server.
 
     Patched on the instance rather than subclassed: utilities are discovered via
@@ -206,6 +269,10 @@ def _local_coned(base: str, totp_secret: str | None = TOTP_SECRET, cls: type[Con
     utility = cls()
     utility._totp_secret = totp_secret
     utility.base_url = lambda: base  # type: ignore[method-assign]
+    if mobile_issuer is not None:
+        utility._mobile_oauth_config = lambda: (mobile_issuer, MOBILE_CLIENT_ID, MOBILE_REDIRECT_URI)  # type: ignore[method-assign]
+    elif cls is ConEd:
+        utility._mobile_oauth_config = lambda: None  # type: ignore[method-assign]
     return utility
 
 
@@ -619,3 +686,109 @@ class TestConEdLogin(unittest.IsolatedAsyncioTestCase):
                 await utility._async_login(quoting_session, utility.base_url(), "user@example.com", "pw")
         # The cookie did arrive, just quoted: that is what the site rejects.
         self.assertEqual(fake.code_device_cookies, [f'"{DEVICE_ID}"'])
+
+    def test_mobile_oauth_config_coned_only(self) -> None:
+        """ConEd uses mobile PKCE config; Oru stays on web Steps 5-6."""
+        self.assertEqual(ConEd()._mobile_oauth_config(), (MOBILE_OKTA_ISSUER, MOBILE_CLIENT_ID, MOBILE_REDIRECT_URI))
+        self.assertIsNone(Oru()._mobile_oauth_config())
+
+    async def test_mobile_pkce_bootstrap_and_refresh_fast_path(self) -> None:
+        """ConEd exchanges PKCE tokens, refreshes via refresh_token without cookies, and falls back on invalid_grant."""
+        fake = _FakeConEd(okta_host="coned.okta.test", dt_value="dt-1", remember_device=True)
+        fake.mobile_access_tokens = ["jwt-1", "jwt-2", "jwt-3"]
+        server = TestServer(fake.app, host="127.0.0.1")
+        await server.start_server()
+        self.addAsyncCleanup(server.close)
+        base = f"http://www.coned.test:{server.port}"
+        issuer = f"http://coned.okta.test:{server.port}/oauth2"
+        session = aiohttp.ClientSession(connector=aiohttp.TCPConnector(resolver=_LoopbackResolver()))
+        self.addAsyncCleanup(session.close)
+        utility = _local_coned(base, totp_secret=TOTP_SECRET, mobile_issuer=issuer)
+
+        # 1. Full login runs Steps 1-4 + PKCE (no energy_use or GetOPowerToken) and persists cookies.
+        login_data: dict[str, Any] = {}
+        tok1 = await utility.async_login(session, "user@example.com", "pw", login_data)
+        self.assertEqual(tok1, "jwt-1")
+        self.assertEqual(login_data, {"ce_device_id": DEVICE_ID, "dt": "dt-1", "dt_domain": "coned.okta.test"})
+        self.assertNotIn("energy_use", fake.requests)
+        self.assertNotIn("GetOPowerToken", fake.requests)
+        self.assertIn("mobile_authorize", fake.requests)
+        self.assertIn("mobile_token:authorization_code", fake.requests)
+
+        # 2. Second login uses grant_type=refresh_token with zero cookies and no /Login.
+        fake.requests.clear()
+        fake.token_request_cookies.clear()
+        tok2 = await utility.async_login(session, "user@example.com", "pw", login_data)
+        self.assertEqual(tok2, "jwt-2")
+        self.assertEqual(fake.requests, ["mobile_token:refresh_token"])
+        self.assertEqual(fake.token_request_cookies, [None])
+
+        # 3. Expired refresh_token (400 invalid_grant) clears _refresh_token and falls back to full login + PKCE.
+        fake.requests.clear()
+        fake.mobile_refresh_status = 400
+        tok3 = await utility.async_login(session, "user@example.com", "pw", login_data)
+        self.assertEqual(tok3, "jwt-3")
+        self.assertEqual(
+            fake.requests,
+            [
+                "mobile_token:refresh_token",
+                "login_page",
+                "Login",
+                "authorize:no_redirect",
+                "code:no_redirect",
+                "mobile_authorize",
+                "mobile_token:authorization_code",
+            ],
+        )
+
+    async def test_mobile_refresh_500_raises_cannot_connect(self) -> None:
+        """A 5xx error on refresh_token raises CannotConnect without falling back to full login."""
+        fake = _FakeConEd(mfa=False)
+        server = TestServer(fake.app, host="127.0.0.1")
+        await server.start_server()
+        self.addAsyncCleanup(server.close)
+        base = f"http://www.coned.test:{server.port}"
+        issuer = f"http://coned.okta.test:{server.port}/oauth2"
+        session = aiohttp.ClientSession(connector=aiohttp.TCPConnector(resolver=_LoopbackResolver()))
+        self.addAsyncCleanup(session.close)
+        utility = _local_coned(base, totp_secret=None, mobile_issuer=issuer)
+        await utility.async_login(session, "user@example.com", "pw", {})
+
+        fake.requests.clear()
+        fake.mobile_refresh_status = 500
+        with self.assertRaises(CannotConnect):
+            await utility.async_login(session, "user@example.com", "pw", {})
+        self.assertEqual(fake.requests, ["mobile_token:refresh_token"])
+        self.assertIsNotNone(utility._refresh_token)
+
+    async def test_mobile_pkce_errors_do_not_fall_back_to_web(self) -> None:
+        """PKCE authorize or token errors raise CannotConnect without falling back to web Steps 5-6."""
+        cases: list[tuple[str, Any]] = [
+            ("mobile_authorize_status", 200),
+            ("mobile_bad_state", True),
+            ("mobile_access_tokens", [None]),
+        ]
+        for attr, value in cases:
+            fake = _FakeConEd(mfa=False)
+            setattr(fake, attr, value)
+            server = TestServer(fake.app, host="127.0.0.1")
+            await server.start_server()
+            self.addAsyncCleanup(server.close)
+            base = f"http://www.coned.test:{server.port}"
+            issuer = f"http://coned.okta.test:{server.port}/oauth2"
+            session = aiohttp.ClientSession(connector=aiohttp.TCPConnector(resolver=_LoopbackResolver()))
+            self.addAsyncCleanup(session.close)
+            utility = _local_coned(base, totp_secret=None, mobile_issuer=issuer)
+            with self.assertRaises(CannotConnect):
+                await utility.async_login(session, "user@example.com", "pw", {})
+            self.assertNotIn("energy_use", fake.requests)
+            self.assertNotIn("GetOPowerToken", fake.requests)
+
+    async def test_oru_stays_on_web_flow(self) -> None:
+        """ORU ignores mobile PKCE and keeps using energy_use + GetOPowerToken."""
+        fake = _FakeConEd(mfa=False)
+        token, _ = await self._login(fake, totp_secret=None, cls=Oru)
+        self.assertEqual(token, "opower-token")
+        self.assertIn("energy_use", fake.requests)
+        self.assertIn("GetOPowerToken", fake.requests)
+        self.assertNotIn("mobile_authorize", fake.requests)
