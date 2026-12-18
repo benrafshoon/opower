@@ -5109,3 +5109,71 @@ async def test_per_account_tokens_proactive_and_401_refresh_without_deadlock(mon
     assert login_round == 3
     assert session.requests[5]["headers"]["authorization"] == f"Bearer {rounds[1][1]}"
     assert session.requests[9]["headers"]["authorization"] == f"Bearer {rounds[2][1]}"
+
+
+@pytest.mark.asyncio
+async def test_on_login_data_updated_callback_and_deepcopy(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Test on_login_data_updated fires only on change, isolates caller dict, and runs on 401 retry."""
+    now = 1_000_000.0
+    monkeypatch.setattr("opower.opower.time.time", lambda: now)
+
+    caller_login_data: dict[str, Any] = {"ce_device_id": "v1"}
+    updates: list[dict[str, Any]] = []
+    session = _QueueSession(
+        [
+            MockResponse(payload={"ok": 1}),
+            MockResponse(status=401, text="expired"),
+            MockResponse(payload={"ok": 2}),
+        ]
+    )
+    opower = Opower(
+        session,  # type: ignore[arg-type]
+        "Consolidated Edison (ConEd)",
+        "user",
+        "pass",
+        login_data=caller_login_data,
+        on_login_data_updated=updates.append,
+    )
+
+    round_num = 0
+
+    async def fake_login(
+        _session: Any,
+        _username: str,
+        _password: str,
+        login_data: dict[str, Any],
+    ) -> str:
+        nonlocal round_num
+        round_num += 1
+        if round_num == 1:
+            # No change on first login
+            return _make_jwt({"exp": now + 1800, "r": 1})
+        if round_num == 2:
+            # Rotated on explicit second login
+            login_data["ce_device_id"] = "v2"
+            return _make_jwt({"exp": now + 1800, "r": 2})
+        # Rotated again during reactive 401 retry
+        login_data["ce_device_id"] = "v3"
+        return _make_jwt({"exp": now + 1800, "r": 3})
+
+    monkeypatch.setattr(opower.utility, "async_login", fake_login)
+
+    # Round 1: unchanged login_data -> callback not called.
+    await opower.async_login()
+    assert updates == []
+
+    # Round 2: changed login_data -> callback receives deep copy; caller dict untouched.
+    await opower.async_login()
+    assert updates == [{"ce_device_id": "v2"}]
+    assert caller_login_data == {"ce_device_id": "v1"}
+
+    # Mutating the callback's dict does not affect Opower's internal state.
+    updates[0]["ce_device_id"] = "mutated"
+
+    # Normal request succeeds without re-login.
+    assert await opower._async_get_request("https://cned.opower.com/ei/test", {}, opower._get_headers()) == {"ok": 1}
+    assert len(updates) == 1
+
+    # Reactive 401 triggers round 3 login -> callback fires with v3.
+    assert await opower._async_get_request("https://cned.opower.com/ei/test", {}, opower._get_headers()) == {"ok": 2}
+    assert updates == [{"ce_device_id": "mutated"}, {"ce_device_id": "v3"}]
