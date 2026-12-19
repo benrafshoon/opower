@@ -2,12 +2,13 @@
 
 import asyncio
 import base64
+import copy
 import dataclasses
 import json
 import logging
 import math
 import time
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from datetime import UTC, date, datetime, timedelta
 from enum import Enum
 from typing import Any
@@ -664,6 +665,7 @@ class Opower:
         password: str,
         optional_totp_secret: str | None = None,
         login_data: dict[str, Any] | None = None,
+        on_login_data_updated: Callable[[dict[str, Any]], None] | None = None,
     ) -> None:
         """Initialize."""
         # Note: Do not modify default headers since Home Assistant that uses this library needs to use
@@ -675,7 +677,8 @@ class Opower:
         self._optional_totp_secret: str | None = optional_totp_secret
         if self.utility.accepts_totp_secret() and self._optional_totp_secret:
             self.utility.set_totp_secret(self._optional_totp_secret.strip())
-        self._login_data: dict[str, Any] = login_data or {}
+        self._login_data: dict[str, Any] = copy.deepcopy(login_data) if login_data else {}
+        self._on_login_data_updated = on_login_data_updated
         self._access_token: str | None = None
         self._customers: list[Any] = []
         # Keyed by customer uuid, for utilities with a separate access token per account.
@@ -714,6 +717,7 @@ class Opower:
     async def _async_login_locked(self) -> None:
         """Perform a login while `self._login_lock` is held."""
         self._session_deadline = None
+        previous_login_data = copy.deepcopy(self._login_data)
         try:
             access_token = await self.utility.async_login(self._session, self._username, self._password, self._login_data)
             await self._async_get_customers_per_account_token()
@@ -732,6 +736,8 @@ class Opower:
             else _token_deadline(access_token, now, mono)
         )
         self._login_generation += 1
+        if self._on_login_data_updated is not None and self._login_data != previous_login_data:
+            self._on_login_data_updated(copy.deepcopy(self._login_data))
 
     async def _async_ensure_login(self, *, min_generation: int = 1) -> None:
         """Ensure an active unexpired session, logging in if needed."""

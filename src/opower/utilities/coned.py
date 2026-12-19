@@ -6,17 +6,105 @@ from time import time
 from typing import Any, ClassVar
 
 import aiohttp
+from aiohttp.abc import AbstractCookieJar
+from aiohttp.client_exceptions import ClientError
 from pyotp import TOTP
 from yarl import URL
 
 from ..const import USER_AGENT
-from ..exceptions import CannotConnect, InvalidAuth
-from .base import UtilityBase
+from ..exceptions import CannotConnect, InvalidAuth, MfaChallenge
+from .base import MfaHandlerBase, UtilityBase
 
 _LOGGER = logging.getLogger(__name__)
 
 RETURN_URL = "/en/accounts-billing/my-account/energy-use"
+LOGIN_API_PATH = "/sitecore/api/ssc/ConEdWeb-Foundation-Login-Areas-LoginAPI/User/0"
 DEVICE_COOKIE = "CE_DEVICE_ID"
+OKTA_DT_COOKIE = "DT"
+
+LOGIN_DATA_CE_DEVICE_ID = "ce_device_id"
+LOGIN_DATA_DT = "dt"
+LOGIN_DATA_DT_DOMAIN = "dt_domain"
+
+
+def _new_login_session(session: aiohttp.ClientSession, jar: aiohttp.CookieJar) -> aiohttp.ClientSession:
+    """Create a private session reusing the caller's connector, proxy, and timeout."""
+    connector = session.connector
+    return aiohttp.ClientSession(
+        connector=connector,
+        connector_owner=connector is None,
+        cookie_jar=jar,
+        headers={"User-Agent": USER_AGENT},
+        trust_env=session.trust_env,
+        timeout=session.timeout,
+    )
+
+
+def _seed_jar(
+    jar: aiohttp.CookieJar,
+    session: aiohttp.ClientSession,
+    base_url: URL,
+    login_data: dict[str, Any],
+) -> None:
+    """Seed the unquoted cookie jar with persisted CE_DEVICE_ID and Okta DT cookies."""
+    # filter_cookies does domain matching, so a Domain=.coned.com cookie counts.
+    device = session.cookie_jar.filter_cookies(base_url).get(DEVICE_COOKIE)
+    device_id = device.value if device is not None and device.value else None
+    if not device_id:
+        saved_device_id = login_data.get(LOGIN_DATA_CE_DEVICE_ID)
+        if isinstance(saved_device_id, str) and saved_device_id:
+            device_id = saved_device_id
+    if device_id:
+        jar.update_cookies({DEVICE_COOKIE: device_id}, base_url)
+
+    dt_value = login_data.get(LOGIN_DATA_DT)
+    dt_domain = login_data.get(LOGIN_DATA_DT_DOMAIN)
+    if isinstance(dt_value, str) and dt_value and isinstance(dt_domain, str) and dt_domain:
+        host = dt_domain.lstrip(".")
+        if host:
+            try:
+                dt_url = URL.build(scheme=base_url.scheme, host=host, port=base_url.port)
+            except ValueError:
+                _LOGGER.debug("Ignoring malformed persisted dt_domain: %r", dt_domain)
+            else:
+                jar.update_cookies({OKTA_DT_COOKIE: dt_value}, dt_url)
+
+
+def _extract_login_data(jar: aiohttp.CookieJar) -> dict[str, str]:
+    """Extract persisted trusted-device cookie values from the login jar."""
+    extracted: dict[str, str] = {}
+    for cookie in jar:
+        if cookie.key == DEVICE_COOKIE and cookie.value:
+            extracted[LOGIN_DATA_CE_DEVICE_ID] = cookie.value
+        elif cookie.key == OKTA_DT_COOKIE and cookie.value:
+            domain = (cookie["domain"] or "").lstrip(".")
+            if domain:
+                extracted[LOGIN_DATA_DT] = cookie.value
+                extracted[LOGIN_DATA_DT_DOMAIN] = domain
+    return extracted
+
+
+def _copy_device_cookie(jar: aiohttp.CookieJar, target_jar: AbstractCookieJar, base_url: URL) -> None:
+    """Copy the CE_DEVICE_ID Morsel to the caller's cookie jar."""
+    for cookie in jar:
+        if cookie.key == DEVICE_COOKIE and cookie.value:
+            target_jar.update_cookies([(cookie.key, cookie)], base_url)
+
+
+async def _async_post_verify_factor(session: aiohttp.ClientSession, base: str, code: str) -> Any:
+    """Post an MFA code to ConEd's VerifyFactor endpoint and return the JSON body."""
+    async with session.post(
+        base + LOGIN_API_PATH + "/VerifyFactor",
+        headers={"Referer": base + "/en/login"},
+        json={
+            "MFACode": code,
+            "ReturnUrl": "",
+            "FromURI": "",
+            "OpenIdRelayState": "",
+        },
+        raise_for_status=True,
+    ) as resp:
+        return await resp.json()
 
 
 class _ConEdTOTP(TOTP):
@@ -28,6 +116,46 @@ class _ConEdTOTP(TOTP):
     """
 
     min_secret_length_bits: ClassVar[int] = 80
+
+
+class ConEdMfaHandler(MfaHandlerBase):
+    """Handle interactive MFA verification for Consolidated Edison and ORU."""
+
+    def __init__(
+        self,
+        session: aiohttp.ClientSession,
+        jar: aiohttp.CookieJar,
+        base: str,
+    ) -> None:
+        """Initialize the MFA handler without holding an open ClientSession."""
+        self._session = session
+        self._jar = jar
+        self._base = base
+
+    async def async_get_mfa_options(self) -> dict[str, str]:
+        """Return empty options; ConEd triggers MFA automatically on /Login."""
+        return {}
+
+    async def async_select_mfa_option(self, option_id: str) -> None:
+        """No-op because ConEd does not require selecting an MFA channel."""
+
+    async def async_submit_mfa_code(self, code: str) -> dict[str, Any]:
+        """Verify the MFA code, complete Okta Step 4, and return persisted cookies."""
+        try:
+            async with _new_login_session(self._session, self._jar) as login_session:
+                mfa_result = await _async_post_verify_factor(login_session, self._base, code)
+                if not mfa_result.get("code"):
+                    raise InvalidAuth("2FA code was invalid")
+                redirect_url = mfa_result.get("authRedirectUrl")
+                if not redirect_url:
+                    raise CannotConnect("ConEd login did not return a redirect URL")
+                async with login_session.get(redirect_url, allow_redirects=True, raise_for_status=True):
+                    pass
+        except (ClientError, TimeoutError) as err:
+            raise CannotConnect(err) from err
+
+        _copy_device_cookie(self._jar, self._session.cookie_jar, URL(self._base))
+        return _extract_login_data(self._jar)
 
 
 class ConEd(UtilityBase):
@@ -84,39 +212,66 @@ class ConEd(UtilityBase):
         """
         base = self.base_url()
         base_url = URL(base)
-        # filter_cookies does domain matching, so a Domain=.coned.com cookie counts.
-        device = session.cookie_jar.filter_cookies(base_url).get(DEVICE_COOKIE)
         jar = aiohttp.CookieJar(quote_cookie=False)
-        if device is not None:
-            jar.update_cookies({DEVICE_COOKIE: device.value}, base_url)
-        # Reuse the caller's connector (TLS, proxy, connection limits) without owning it.
-        connector = session.connector
+        _seed_jar(jar, session, base_url, login_data)
+        mfa_challenged = False
         try:
-            async with aiohttp.ClientSession(
-                connector=connector,
-                connector_owner=connector is None,
-                cookie_jar=jar,
-                headers={"User-Agent": USER_AGENT},
-                trust_env=session.trust_env,
-                timeout=session.timeout,
-            ) as login_session:
-                return await self._async_login(login_session, base, username, password)
+            async with _new_login_session(session, jar) as login_session:
+                token = await self._async_login(login_session, session, jar, base, username, password)
+        except MfaChallenge:
+            mfa_challenged = True
+            raise
         finally:
-            # Keep the device cookie even if a later step failed, as the shared
-            # session did before. Copy the whole Morsel so domain, expiry and
-            # Secure are kept.
-            for cookie in jar:
-                if cookie.key == DEVICE_COOKIE:
-                    session.cookie_jar.update_cookies([(cookie.key, cookie)], base_url)
+            if not mfa_challenged:
+                # Keep the device cookie even if a later step failed, as the shared
+                # session did before. Copy the whole Morsel so domain, expiry and
+                # Secure are kept.
+                _copy_device_cookie(jar, session.cookie_jar, base_url)
+        extracted = _extract_login_data(jar)
+        for key in (LOGIN_DATA_CE_DEVICE_ID, LOGIN_DATA_DT, LOGIN_DATA_DT_DOMAIN):
+            if key in extracted:
+                login_data[key] = extracted[key]
+            else:
+                login_data.pop(key, None)
+        return token
+
+    async def _async_verify_totp(
+        self,
+        session: aiohttp.ClientSession,
+        base: str,
+    ) -> str | None:
+        """Verify MFA via configured TOTP secret and return authRedirectUrl."""
+        assert self._totp_secret is not None
+        try:
+            totp = _ConEdTOTP(self._totp_secret)
+            counter = int(time()) // totp.interval
+            first_code = totp.generate_otp(counter)
+        except ValueError as err:
+            raise InvalidAuth("Invalid TOTP secret") from err
+
+        mfa_result = await _async_post_verify_factor(session, base, first_code)
+        if not mfa_result["code"]:
+            # ConEd rejects a TOTP code it already accepted, e.g. in a login moments earlier.
+            _LOGGER.debug("ConEd rejected the TOTP code; retrying with the next one")
+            now = time()
+            await sleep(min((now // totp.interval + 1) * totp.interval - now + 1, totp.interval + 1))
+            counter = max(counter + 1, int(time()) // totp.interval)
+            mfa_result = await _async_post_verify_factor(session, base, totp.generate_otp(counter))
+        if not mfa_result["code"]:
+            raise InvalidAuth("2FA code was invalid. Is the secret wrong?")
+        redirect_url = mfa_result.get("authRedirectUrl")
+        return str(redirect_url) if redirect_url else None
 
     async def _async_login(
         self,
         session: aiohttp.ClientSession,
+        caller_session: aiohttp.ClientSession,
+        jar: aiohttp.CookieJar,
         base: str,
         username: str,
         password: str,
     ) -> str:
-        login_base = base + "/sitecore/api/ssc/ConEdWeb-Foundation-Login-Areas-LoginAPI/User/0"
+        login_base = base + LOGIN_API_PATH
         login_headers = {"Referer": base + "/en/login"}
         # The login page sets the pre-login session cookies the Login API expects.
         async with session.get(base + "/en/login", raise_for_status=True):
@@ -139,55 +294,26 @@ class ConEd(UtilityBase):
         if not result["login"]:
             raise InvalidAuth("Username/Password are invalid")
 
-        redirectUrl = None
+        redirect_url = None
         if "authRedirectUrl" in result:
-            redirectUrl = result["authRedirectUrl"]
+            redirect_url = result["authRedirectUrl"]
         elif result["newDevice"]:
             # With noMfa and no authRedirectUrl there is nothing to follow, so the
             # redirect URL check below raises; that response has not been observed.
             if not result["noMfa"]:
                 if not self._totp_secret:
-                    raise InvalidAuth("TOTP secret is required for MFA accounts")
-
-                try:
-                    totp = _ConEdTOTP(self._totp_secret)
-                    counter = int(time()) // totp.interval
-                    first_code = totp.generate_otp(counter)
-                except ValueError as err:
-                    raise InvalidAuth("Invalid TOTP secret") from err
-
-                async def verify_factor(code: str) -> Any:
-                    async with session.post(
-                        login_base + "/VerifyFactor",
-                        headers=login_headers,
-                        json={
-                            "MFACode": code,
-                            "ReturnUrl": "",
-                            "FromURI": "",
-                            "OpenIdRelayState": "",
-                        },
-                        raise_for_status=True,
-                    ) as resp:
-                        return await resp.json()
-
-                mfaResult = await verify_factor(first_code)
-                if not mfaResult["code"]:
-                    # ConEd rejects a TOTP code it already accepted, e.g. in a login moments earlier.
-                    _LOGGER.debug("ConEd rejected the TOTP code; retrying with the next one")
-                    now = time()
-                    await sleep(min((now // totp.interval + 1) * totp.interval - now + 1, totp.interval + 1))
-                    counter = max(counter + 1, int(time()) // totp.interval)
-                    mfaResult = await verify_factor(totp.generate_otp(counter))
-                if not mfaResult["code"]:
-                    raise InvalidAuth("2FA code was invalid. Is the secret wrong?")
-                redirectUrl = mfaResult["authRedirectUrl"]
+                    raise MfaChallenge(
+                        "ConEd MFA required",
+                        ConEdMfaHandler(caller_session, jar, base),
+                    )
+                redirect_url = await self._async_verify_totp(session, base)
         else:
             raise InvalidAuth("Login Failed")
 
-        if not redirectUrl:
+        if not redirect_url:
             raise CannotConnect("ConEd login did not return a redirect URL")
         # Okta authorize -> coned.com/?code=... (the site exchanges the code server-side).
-        async with session.get(redirectUrl, allow_redirects=True, raise_for_status=True):
+        async with session.get(redirect_url, allow_redirects=True, raise_for_status=True):
             pass
 
         # The Opower token is only minted after a second Okta round that the

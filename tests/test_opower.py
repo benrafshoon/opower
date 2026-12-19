@@ -5208,3 +5208,61 @@ async def test_realtime_usage_does_not_fallback_on_relogin_cannot_connect(monkey
 
     assert len(calls) == 2
     assert session.requests == []
+
+
+@pytest.mark.asyncio
+async def test_on_login_data_updated_callback_and_deep_copy(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Test on_login_data_updated fires only on change, isolates caller dict, and runs on 401 retry."""
+    now, mono = 1_000_000.0, 100.0
+    monkeypatch.setattr("opower.opower.time.time", lambda: now)
+    monkeypatch.setattr("opower.opower.time.monotonic", lambda: mono)
+    initial: dict[str, Any] = {"ce_device_id": "dev1", "nested": {"k": "v"}}
+    updates: list[dict[str, Any]] = []
+    session = _QueueSession(
+        [
+            _FakeResponse({}, status=401),
+            _FakeResponse({"ok": True}, status=200),
+        ]
+    )
+    opower = Opower(
+        session,  # type: ignore[arg-type]
+        "Consolidated Edison (ConEd)",
+        "user",
+        "pass",
+        login_data=initial,
+        on_login_data_updated=updates.append,
+    )
+    call_count = 0
+
+    async def fake_login(
+        _sess: aiohttp.ClientSession,
+        _user: str,
+        _pw: str,
+        login_data: dict[str, Any],
+    ) -> str:
+        nonlocal call_count
+        call_count += 1
+        if call_count == 1:
+            login_data["dt"] = "dt-1"
+            login_data["nested"]["k"] = "mutated"
+        elif call_count == 3:
+            login_data["dt"] = "dt-2"
+        return _make_jwt({"exp": now + 1800})
+
+    monkeypatch.setattr(opower.utility, "async_login", fake_login)
+
+    # First login changes login_data -> callback fires; caller's original dict is untouched.
+    await opower.async_login()
+    assert initial == {"ce_device_id": "dev1", "nested": {"k": "v"}}
+    assert len(updates) == 1
+    assert updates[0]["dt"] == "dt-1"
+    updates[0]["dt"] = "caller-mutated"
+
+    # Second login makes no change -> callback does not fire.
+    await opower.async_login()
+    assert len(updates) == 1
+
+    # Reactive 401 re-login rotates dt -> callback fires with updated value.
+    assert await opower._async_get_request("https://cned.opower.com/ei/test", {}, opower._get_headers()) == {"ok": True}
+    assert len(updates) == 2
+    assert updates[1]["dt"] == "dt-2"

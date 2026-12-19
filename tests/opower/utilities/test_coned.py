@@ -12,9 +12,16 @@ from aiohttp.abc import AbstractResolver, ResolveResult
 from aiohttp.test_utils import TestServer
 from yarl import URL
 
-from opower.exceptions import CannotConnect, InvalidAuth
+from opower.exceptions import CannotConnect, InvalidAuth, MfaChallenge
 from opower.utilities import coned
-from opower.utilities.coned import ConEd, _ConEdTOTP
+from opower.utilities.coned import (
+    LOGIN_DATA_CE_DEVICE_ID,
+    LOGIN_DATA_DT,
+    LOGIN_DATA_DT_DOMAIN,
+    ConEd,
+    ConEdMfaHandler,
+    _ConEdTOTP,
+)
 from opower.utilities.oru import Oru
 
 LOGIN_API = "/sitecore/api/ssc/ConEdWeb-Foundation-Login-Areas-LoginAPI/User/0"
@@ -43,6 +50,9 @@ class _FakeConEd:
         set_device: bool = True,
         reject_codes: int = 0,
         verify_status: int = 200,
+        okta_host: str | None = None,
+        dt_value: str | None = None,
+        remember_device: bool = False,
     ) -> None:
         """Configure the scenario.
 
@@ -52,6 +62,11 @@ class _FakeConEd:
         self.mfa = mfa
         self.set_device = set_device
         self.device_attrs = ""
+        self.okta_host = okta_host
+        self.dt_value = dt_value
+        self.remember_device = remember_device
+        self.trusted_devices: set[str] = set()
+        self.seen_dt_cookies: list[str | None] = []
         self.code_device_cookies: list[str | None] = []
         self.token = token
         self.login_ok = login_ok
@@ -96,16 +111,23 @@ class _FakeConEd:
         self.requests.append("redirected_to_login")
         return web.Response(text="<html>please log in</html>")
 
+    def _authorize_url(self, request: web.Request, state: str = "no_redirect") -> str:
+        url = request.url.with_path("/oauth2/authorize").with_query(state=state)
+        if self.okta_host:
+            url = url.with_host(self.okta_host)
+        return str(url)
+
     async def login(self, request: web.Request) -> web.Response:
         self.requests.append("Login")
         self.login_bodies.append(await request.json())
         if not self.login_ok:
             return web.json_response({"login": False})
-        if not self.mfa:
+        device_cookie = self._raw_cookie(request, "CE_DEVICE_ID")
+        if not self.mfa or (self.remember_device and device_cookie in self.trusted_devices):
             return web.json_response(
                 {
                     "login": True,
-                    "authRedirectUrl": str(request.url.with_path("/oauth2/authorize").with_query(state="no_redirect")),
+                    "authRedirectUrl": self._authorize_url(request),
                 }
             )
         resp = web.json_response({"login": True, "newDevice": True, "noMfa": False})
@@ -128,13 +150,20 @@ class _FakeConEd:
             self.reject_codes = max(self.reject_codes - 1, 0)
             return web.json_response({"code": False, "codeErrorMsg": "Invalid code"})
         self.accepted_codes.add(body["MFACode"])
-        return web.json_response(
-            {"code": True, "authRedirectUrl": str(request.url.with_path("/oauth2/authorize").with_query(state="no_redirect"))}
-        )
+        if device_cookie := self._raw_cookie(request, "CE_DEVICE_ID"):
+            self.trusted_devices.add(device_cookie)
+        return web.json_response({"code": True, "authRedirectUrl": self._authorize_url(request)})
 
     async def authorize(self, request: web.Request) -> web.Response:
         self.requests.append(f"authorize:{request.query['state']}")
-        raise web.HTTPFound(f"/?code=abc&state={request.query['state']}")
+        self.seen_dt_cookies.append(self._raw_cookie(request, "DT"))
+        target = request.url.with_path("/").with_query(code="abc", state=request.query["state"])
+        if self.okta_host:
+            target = target.with_host("www.localhost")
+        resp = web.HTTPFound(str(target))
+        if self.dt_value is not None:
+            resp.set_cookie("DT", self.dt_value, path="/")
+        raise resp
 
     async def home(self, request: web.Request) -> web.Response:
         if "code" not in request.query:
@@ -222,6 +251,7 @@ class TestConEdLogin(unittest.IsolatedAsyncioTestCase):
         device_cookie: str | None = None,
         host: str = "localhost",
         cls: type[ConEd] = ConEd,
+        login_data: dict[str, Any] | None = None,
     ) -> tuple[str, aiohttp.ClientSession]:
         server = TestServer(fake.app, host="127.0.0.1")
         await server.start_server()
@@ -234,7 +264,7 @@ class TestConEdLogin(unittest.IsolatedAsyncioTestCase):
         if device_cookie is not None:
             session.cookie_jar.update_cookies_from_headers([device_cookie], URL(base))
         utility = _local_coned(base, totp_secret, cls)
-        token = await utility.async_login(session, "user@example.com", "pw", {})
+        token = await utility.async_login(session, "user@example.com", "pw", {} if login_data is None else login_data)
         return token, session
 
     async def test_login_returns_opower_token(self) -> None:
@@ -401,10 +431,101 @@ class TestConEdLogin(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(token, "opower-token")
         self.assertNotIn("VerifyFactor", fake.requests)
 
-    async def test_missing_totp_secret_raises(self) -> None:
-        """An MFA account without a TOTP secret fails clearly."""
+    async def test_missing_totp_secret_raises_mfa_challenge(self) -> None:
+        """An MFA account without a TOTP secret raises MfaChallenge and leaves caller jar clean."""
+        fake = _FakeConEd(okta_host="okta.localhost", dt_value="dt-token-1", remember_device=True)
+        server = TestServer(fake.app, host="127.0.0.1")
+        await server.start_server()
+        self.addAsyncCleanup(server.close)
+        base = f"http://www.localhost:{server.port}"
+        session = aiohttp.ClientSession(connector=aiohttp.TCPConnector(resolver=_LoopbackResolver()))
+        self.addAsyncCleanup(session.close)
+        utility = _local_coned(base, totp_secret=None)
+        with self.assertRaises(MfaChallenge) as ctx:
+            await utility.async_login(session, "user@example.com", "pw", {})
+        # Unverified device cookie must not be copied to caller's jar on challenge.
+        self.assertEqual([c for c in session.cookie_jar if c.key == "CE_DEVICE_ID"], [])
+        handler = ctx.exception.handler
+        self.assertIsInstance(handler, ConEdMfaHandler)
+        self.assertEqual(await handler.async_get_mfa_options(), {})
+        await handler.async_select_mfa_option("unused")
+        login_data = await handler.async_submit_mfa_code("123456")
+        self.assertEqual(
+            login_data,
+            {
+                LOGIN_DATA_CE_DEVICE_ID: DEVICE_ID,
+                LOGIN_DATA_DT: "dt-token-1",
+                LOGIN_DATA_DT_DOMAIN: "okta.localhost",
+            },
+        )
+        # Fresh session using persisted login_data skips VerifyFactor and sends DT to Okta.
+        fresh_session = aiohttp.ClientSession(connector=aiohttp.TCPConnector(resolver=_LoopbackResolver()))
+        self.addAsyncCleanup(fresh_session.close)
+        fake.requests.clear()
+        fake.seen_dt_cookies.clear()
+        token = await utility.async_login(fresh_session, "user@example.com", "pw", login_data)
+        self.assertEqual(token, "opower-token")
+        self.assertNotIn("VerifyFactor", fake.requests)
+        self.assertEqual(fake.seen_dt_cookies[0], "dt-token-1")
+
+    async def test_mfa_handler_invalid_code_and_network_error(self) -> None:
+        """ConEdMfaHandler maps invalid codes to InvalidAuth (allowing retry) and HTTP errors to CannotConnect."""
+        fake = _FakeConEd(reject_codes=1)
+        server = TestServer(fake.app, host="127.0.0.1")
+        await server.start_server()
+        self.addAsyncCleanup(server.close)
+        session = aiohttp.ClientSession(connector=aiohttp.TCPConnector(resolver=_LoopbackResolver()))
+        self.addAsyncCleanup(session.close)
+        utility = _local_coned(f"http://localhost:{server.port}", totp_secret=None)
+        with self.assertRaises(MfaChallenge) as ctx:
+            await utility.async_login(session, "user@example.com", "pw", {})
+        handler = ctx.exception.handler
         with self.assertRaises(InvalidAuth):
-            await self._login(_FakeConEd(), totp_secret=None)
+            await handler.async_submit_mfa_code("000000")
+        # Retry with a valid code succeeds on the same handler.
+        login_data = await handler.async_submit_mfa_code("654321")
+        self.assertEqual(login_data[LOGIN_DATA_CE_DEVICE_ID], DEVICE_ID)
+
+        # Non-200 on VerifyFactor maps to CannotConnect.
+        fake_err = _FakeConEd(verify_status=503)
+        err_server = TestServer(fake_err.app, host="127.0.0.1")
+        await err_server.start_server()
+        self.addAsyncCleanup(err_server.close)
+        err_utility = _local_coned(f"http://localhost:{err_server.port}", totp_secret=None)
+        with self.assertRaises(MfaChallenge) as err_ctx:
+            await err_utility.async_login(session, "user@example.com", "pw", {})
+        with self.assertRaises(CannotConnect):
+            await err_ctx.exception.handler.async_submit_mfa_code("123456")
+
+    async def test_totp_login_persists_and_rotates_login_data_and_ignores_malformed(self) -> None:
+        """TOTP logins populate login_data, rotate changed cookies, and ignore malformed persisted values."""
+        fake = _FakeConEd(okta_host="okta.localhost", dt_value="dt-v1", remember_device=True)
+        login_data: dict[str, Any] = {LOGIN_DATA_DT: "stale", LOGIN_DATA_DT_DOMAIN: "bad host/path"}
+        token, _ = await self._login(fake, host="www.localhost", login_data=login_data)
+        self.assertEqual(token, "opower-token")
+        self.assertEqual(
+            login_data,
+            {
+                LOGIN_DATA_CE_DEVICE_ID: DEVICE_ID,
+                LOGIN_DATA_DT: "dt-v1",
+                LOGIN_DATA_DT_DOMAIN: "okta.localhost",
+            },
+        )
+        # Rotate DT on a subsequent login.
+        fake.dt_value = "dt-v2"
+        fake.requests.clear()
+        token2, _ = await self._login(fake, host="www.localhost", login_data=login_data)
+        self.assertEqual(token2, "opower-token")
+        self.assertNotIn("VerifyFactor", fake.requests)
+        self.assertEqual(login_data[LOGIN_DATA_DT], "dt-v2")
+
+    async def test_oru_inherits_mfa_and_cookie_persistence(self) -> None:
+        """ORU inherits ConEdMfaHandler and login_data persistence."""
+        fake = _FakeConEd(okta_host="okta.localhost", dt_value="oru-dt", remember_device=True)
+        login_data: dict[str, Any] = {}
+        token, _ = await self._login(fake, host="www.localhost", cls=Oru, login_data=login_data)
+        self.assertEqual(token, "opower-token")
+        self.assertEqual(login_data[LOGIN_DATA_DT], "oru-dt")
 
     async def test_invalid_totp_secret_raises(self) -> None:
         """A malformed TOTP secret raises InvalidAuth instead of ValueError."""
@@ -435,6 +556,13 @@ class TestConEdLogin(unittest.IsolatedAsyncioTestCase):
         connector = aiohttp.TCPConnector(resolver=_LoopbackResolver())
         async with aiohttp.ClientSession(connector=connector) as quoting_session:
             with self.assertRaises(CannotConnect):
-                await utility._async_login(quoting_session, utility.base_url(), "user@example.com", "pw")
+                await utility._async_login(
+                    quoting_session,
+                    quoting_session,
+                    aiohttp.CookieJar(quote_cookie=False),
+                    utility.base_url(),
+                    "user@example.com",
+                    "pw",
+                )
         # The cookie did arrive, just quoted: that is what the site rejects.
         self.assertEqual(fake.code_device_cookies, [f'"{DEVICE_ID}"'])
